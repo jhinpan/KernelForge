@@ -171,12 +171,22 @@ class FSDPTrainRayActor(TrainRayActor):
     
     def setup_context_parallelism(self) -> None:
         world_size = dist.get_world_size()
-        all_ranks = list(range(world_size))
-        self.cp_group = dist.new_group(ranks=all_ranks, backend="nccl")
-        self.cp_size = world_size
-        self.cp_rank = dist.get_rank(group=self.cp_group)
+        rank = dist.get_rank()
+        self.cp_size = getattr(self.args, "context_parallel_size", 2)
+        self.dp_size = world_size // self.cp_size
+        self.dp_rank = rank // self.cp_size
+        self.cp_rank = rank % self.cp_size
+        
+        print(f"[Rank {rank}] Setting up CP: world_size={world_size}, cp_size={self.cp_size}, dp_size={self.dp_size}")
+        
+        for dp_r in range(self.dp_size):
+            cp_ranks = [dp_r * self.cp_size + cp_r for cp_r in range(self.cp_size)]
+            group = dist.new_group(ranks=cp_ranks, backend="nccl")
+            if rank in cp_ranks:
+                self.cp_group = group
+        
         substitute_hf_flash_attn(self.cp_group, heads_k_stride=1)
-        print(f"[Rank {self.cp_rank}] Context Parallelism initialized - CP group size: {self.cp_size}")
+        print(f"[Rank {rank}] CP initialized: dp_rank={self.dp_rank}, cp_rank={self.cp_rank}")
 
     @timer
     def sleep(self) -> None:
@@ -422,7 +432,9 @@ class FSDPTrainRayActor(TrainRayActor):
         world_size = dist.get_world_size()
         rank = dist.get_rank()
 
-        rollout_data = process_rollout_data(self.args, rollout_data_ref, rank, world_size)
+        dp_rank = self.dp_rank if self.args.enable_cp else rank
+        dp_size = self.dp_size if self.args.enable_cp else world_size
+        rollout_data = process_rollout_data(self.args, rollout_data_ref, dp_rank, dp_size)
         if self.args.advantage_estimator in ["grpo", "gspo"]:
             rollout_data["advantages"] = rollout_data["returns"] = [
                 torch.tensor([rollout_data["rewards"][i]] * rollout_data["response_lengths"][i])
